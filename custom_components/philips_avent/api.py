@@ -5,8 +5,10 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 import aiohttp
@@ -18,11 +20,34 @@ except ImportError:
 
 _LOGGER = logging.getLogger(__name__)
 
+DEFAULT_COUNTRY_CODE = "49"
+EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+
 SIGN_PARAM_WHITELIST = frozenset([
     "a", "v", "lat", "lon", "lang", "deviceId", "appVersion", "ttid",
     "isH5", "h5Token", "os", "clientId", "postData", "time", "requestId",
     "et", "n4h5", "sid", "chKey", "sp",
 ])
+
+SENSITIVE_LOG_KEYS = frozenset({
+    "email",
+    "ecode",
+    "encrypted_password",
+    "localkey",
+    "local_key",
+    "mfacode",
+    "options",
+    "partner",
+    "partneridentity",
+    "partner_identity",
+    "passwd",
+    "password",
+    "pbkey",
+    "sid",
+    "sign",
+    "signing_key",
+    "token",
+})
 
 
 def _swap(s: str) -> str:
@@ -40,6 +65,54 @@ def _sign(params: dict[str, str]) -> str:
     return hmac.new(
         TUYA_SIGNING_KEY.encode(), param_str.encode(), hashlib.sha256
     ).hexdigest()
+
+
+def mask_email(email: str) -> str:
+    """Return a PII-light email representation for logs."""
+    at = email.find("@")
+    if at <= 0 or at == len(email) - 1:
+        return "***"
+    return f"{email[:1]}***{email[at:]}"
+
+
+def _mask_emails_in_text(text: str) -> str:
+    return EMAIL_RE.sub(r"\1***\2", text)
+
+
+def _redact_for_log(value: Any) -> Any:
+    """Redact secrets recursively while preserving safe diagnostic fields."""
+    if isinstance(value, Mapping):
+        redacted = {}
+        for key, item in value.items():
+            key_str = str(key)
+            normalized = key_str.replace("-", "_").lower()
+            if normalized in {"email", "username"} and isinstance(item, str):
+                redacted[key_str] = mask_email(item)
+            elif normalized in SENSITIVE_LOG_KEYS:
+                redacted[key_str] = "**REDACTED**"
+            else:
+                redacted[key_str] = _redact_for_log(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_for_log(item) for item in value]
+    return value
+
+
+def _country_code_from(post_data: Any, extra_params: dict[str, str] | None = None) -> str | None:
+    if isinstance(post_data, Mapping):
+        country_code = post_data.get("countryCode")
+        if country_code:
+            return str(country_code)
+    if isinstance(post_data, str):
+        try:
+            decoded = json.loads(post_data)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, Mapping) and decoded.get("countryCode"):
+            return str(decoded["countryCode"])
+    if extra_params and extra_params.get("countryCode"):
+        return extra_params["countryCode"]
+    return None
 
 
 class TuyaAPIError(Exception):
@@ -108,10 +181,23 @@ class PhilipsAventAPI:
     async def _call(
         self, action: str, version: str = "1.0", post_data: Any = None,
         extra_params: dict[str, str] | None = None,
+        sid_cleared_for_login: bool = False,
     ) -> dict:
         params = self._build_params(action, version, post_data)
         if extra_params:
             params.update(extra_params)
+        request_id = params.get("requestId", "")
+        country_code = _country_code_from(post_data, extra_params)
+        _LOGGER.debug(
+            "Tuya API request: action=%s version=%s request_id=%s country_code=%s sid_cleared_for_login=%s post_data=%s extra_params=%s",
+            action,
+            version,
+            request_id,
+            country_code or "-",
+            sid_cleared_for_login,
+            _redact_for_log(post_data),
+            _redact_for_log(extra_params or {}),
+        )
         async with self._session.post(
             TUYA_API_URL,
             data=params,
@@ -120,26 +206,50 @@ class PhilipsAventAPI:
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         ) as resp:
+            status = resp.status
             result = await resp.json(content_type=None)
         if not result.get("success"):
-            raise TuyaAPIError(
-                result.get("errorCode", "UNKNOWN"),
-                result.get("errorMsg", "Unknown error"),
+            error_code = result.get("errorCode", "UNKNOWN")
+            error_msg = result.get("errorMsg", "Unknown error")
+            _LOGGER.debug(
+                "Tuya API error: action=%s version=%s request_id=%s status=%s country_code=%s sid_cleared_for_login=%s error_code=%s error_msg=%s",
+                action,
+                version,
+                request_id,
+                status,
+                country_code or "-",
+                sid_cleared_for_login,
+                error_code,
+                _mask_emails_in_text(error_msg),
             )
+            raise TuyaAPIError(
+                error_code,
+                error_msg,
+            )
+        _LOGGER.debug(
+            "Tuya API success: action=%s version=%s request_id=%s status=%s country_code=%s sid_cleared_for_login=%s",
+            action,
+            version,
+            request_id,
+            status,
+            country_code or "-",
+            sid_cleared_for_login,
+        )
         return result.get("result")
 
     # -- Login flow --------------------------------------------------------
 
-    async def get_rsa_token(self, email: str, country_code: str = "39") -> dict:
+    async def get_rsa_token(self, email: str, country_code: str = DEFAULT_COUNTRY_CODE) -> dict:
         return await self._call(
             "thing.m.user.username.token.get",
             "2.0",
             {"countryCode": country_code, "username": email, "isUid": False},
+            sid_cleared_for_login=True,
         )
 
     async def login_password(
         self, email: str, encrypted_password: str, token: str,
-        country_code: str = "39", mfa_code: str = "",
+        country_code: str = DEFAULT_COUNTRY_CODE, mfa_code: str = "",
     ) -> dict:
         old_sid = self.sid
         self.sid = ""
@@ -155,6 +265,7 @@ class PhilipsAventAPI:
                     "ifencrypt": 1,
                     "options": json.dumps({"group": 1, "mfaCode": mfa_code}),
                 },
+                sid_cleared_for_login=True,
             )
         except TuyaAPIError:
             self.sid = old_sid
@@ -162,7 +273,7 @@ class PhilipsAventAPI:
 
     async def trigger_mfa(
         self, email: str, encrypted_password: str, token: str,
-        country_code: str = "39",
+        country_code: str = DEFAULT_COUNTRY_CODE,
     ) -> dict:
         old_sid = self.sid
         self.sid = ""
@@ -178,6 +289,7 @@ class PhilipsAventAPI:
                     "ifencrypt": 1,
                     "options": json.dumps({"group": 1, "mfaCode": "null"}),
                 },
+                sid_cleared_for_login=True,
             )
         finally:
             self.sid = old_sid

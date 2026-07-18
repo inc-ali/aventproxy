@@ -12,7 +12,7 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import PhilipsAventAPI, TuyaAPIError, classify_login_error
+from .api import DEFAULT_COUNTRY_CODE, PhilipsAventAPI, TuyaAPIError, classify_login_error, mask_email
 from .const import CONF_BRIDGE_PORT, CONF_ECODE, CONF_PARTNER, CONF_SID, CONF_UID, DEFAULT_BRIDGE_PORT, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,6 +29,27 @@ STEP_MFA_DATA_SCHEMA = vol.Schema(
         vol.Required("mfa_code"): str,
     }
 )
+
+
+def _log_login_stage(flow_name: str, stage: str, email: str) -> None:
+    _LOGGER.info(
+        "%s step: %s (email=%s, country_code=%s)",
+        flow_name,
+        stage,
+        mask_email(email),
+        DEFAULT_COUNTRY_CODE,
+    )
+
+
+def _log_login_failure(flow_name: str, stage: str, email: str, err: TuyaAPIError) -> None:
+    _LOGGER.error(
+        "%s failed during %s: %s (email=%s, country_code=%s)",
+        flow_name,
+        stage,
+        err.code,
+        mask_email(email),
+        DEFAULT_COUNTRY_CODE,
+    )
 
 
 class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -56,32 +77,53 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._password = user_input[CONF_PASSWORD]
 
             self._api = PhilipsAventAPI(async_get_clientsession(self.hass))
+            stage = "initialization"
 
             try:
                 # Get RSA token
-                token_data = await self._api.get_rsa_token(self._email)
+                stage = "RSA token request"
+                _log_login_stage("Philips Avent login", stage, self._email)
+                token_data = await self._api.get_rsa_token(self._email, DEFAULT_COUNTRY_CODE)
                 encrypted = await self.hass.async_add_executor_job(
                     PhilipsAventAPI.encrypt_password,
                     self._password, token_data["pbKey"],
                 )
 
                 # First login attempt — triggers MFA
+                stage = "initial password login"
+                _log_login_stage("Philips Avent login", stage, self._email)
                 try:
                     await self._api.login_password(
-                        self._email, encrypted, token_data["token"], mfa_code=""
+                        self._email,
+                        encrypted,
+                        token_data["token"],
+                        country_code=DEFAULT_COUNTRY_CODE,
+                        mfa_code="",
                     )
                 except TuyaAPIError as e:
                     if e.code != "MFA_NEED_SEND_CODE":
                         raise
+                    _LOGGER.info(
+                        "Philips Avent login accepted password and requires MFA (email=%s, country_code=%s)",
+                        mask_email(self._email),
+                        DEFAULT_COUNTRY_CODE,
+                    )
 
                 # Get fresh token and trigger MFA code
-                token_data2 = await self._api.get_rsa_token(self._email)
+                stage = "MFA RSA token request"
+                _log_login_stage("Philips Avent login", stage, self._email)
+                token_data2 = await self._api.get_rsa_token(self._email, DEFAULT_COUNTRY_CODE)
                 encrypted2 = await self.hass.async_add_executor_job(
                     PhilipsAventAPI.encrypt_password,
                     self._password, token_data2["pbKey"],
                 )
+                stage = "MFA code trigger"
+                _log_login_stage("Philips Avent login", stage, self._email)
                 await self._api.trigger_mfa(
-                    self._email, encrypted2, token_data2["token"]
+                    self._email,
+                    encrypted2,
+                    token_data2["token"],
+                    country_code=DEFAULT_COUNTRY_CODE,
                 )
 
                 return await self.async_step_mfa()
@@ -89,11 +131,16 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except AbortFlow:
                 raise
             except TuyaAPIError as e:
-                _LOGGER.error("Login failed: %s", e)
+                _log_login_failure("Philips Avent login", stage, self._email, e)
                 errors["base"] = classify_login_error(e.code)
                 error_code = e.code
             except Exception:
-                _LOGGER.exception("Unexpected error")
+                _LOGGER.exception(
+                    "Unexpected error during Philips Avent login stage %s (email=%s, country_code=%s)",
+                    stage,
+                    mask_email(self._email),
+                    DEFAULT_COUNTRY_CODE,
+                )
                 errors["base"] = "unknown"
 
         return self.async_show_form(
@@ -110,18 +157,27 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             mfa_code = user_input["mfa_code"]
+            stage = "initialization"
 
             try:
                 # Get fresh RSA token for final login
-                token_data = await self._api.get_rsa_token(self._email)
+                stage = "final MFA RSA token request"
+                _log_login_stage("Philips Avent MFA login", stage, self._email)
+                token_data = await self._api.get_rsa_token(self._email, DEFAULT_COUNTRY_CODE)
                 encrypted = await self.hass.async_add_executor_job(
                     PhilipsAventAPI.encrypt_password,
                     self._password, token_data["pbKey"],
                 )
 
                 # Login with MFA code
+                stage = "final MFA password login"
+                _log_login_stage("Philips Avent MFA login", stage, self._email)
                 result = await self._api.login_password(
-                    self._email, encrypted, token_data["token"], mfa_code=mfa_code
+                    self._email,
+                    encrypted,
+                    token_data["token"],
+                    country_code=DEFAULT_COUNTRY_CODE,
+                    mfa_code=mfa_code,
                 )
 
                 sid = result["sid"]
@@ -161,11 +217,16 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except AbortFlow:
                 raise
             except TuyaAPIError as e:
-                _LOGGER.error("MFA login failed: %s", e)
+                _log_login_failure("Philips Avent MFA login", stage, self._email, e)
                 errors["base"] = classify_login_error(e.code, mfa=True)
                 error_code = e.code
             except Exception:
-                _LOGGER.exception("Unexpected error")
+                _LOGGER.exception(
+                    "Unexpected error during Philips Avent MFA login stage %s (email=%s, country_code=%s)",
+                    stage,
+                    mask_email(self._email),
+                    DEFAULT_COUNTRY_CODE,
+                )
                 errors["base"] = "unknown"
 
         return self.async_show_form(
@@ -185,50 +246,78 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         error_code = ""
 
         if user_input is not None:
+            email = user_input[CONF_EMAIL]
+            password = user_input[CONF_PASSWORD]
+            stage = "initialization"
             try:
                 session = async_get_clientsession(self.hass)
                 api = PhilipsAventAPI(session)
 
                 # Get RSA token
-                token_data = await api.get_rsa_token(user_input[CONF_EMAIL])
+                stage = "reauth RSA token request"
+                _log_login_stage("Philips Avent reauth", stage, email)
+                token_data = await api.get_rsa_token(email, DEFAULT_COUNTRY_CODE)
                 encrypted = await self.hass.async_add_executor_job(
                     PhilipsAventAPI.encrypt_password,
-                    user_input[CONF_PASSWORD], token_data["pbKey"],
+                    password, token_data["pbKey"],
                 )
 
                 # First login attempt — triggers MFA
+                stage = "reauth initial password login"
+                _log_login_stage("Philips Avent reauth", stage, email)
                 try:
                     await api.login_password(
-                        user_input[CONF_EMAIL], encrypted, token_data["token"], mfa_code=""
+                        email,
+                        encrypted,
+                        token_data["token"],
+                        country_code=DEFAULT_COUNTRY_CODE,
+                        mfa_code="",
                     )
                 except TuyaAPIError as e:
                     if e.code != "MFA_NEED_SEND_CODE":
                         raise
+                    _LOGGER.info(
+                        "Philips Avent reauth accepted password and requires MFA (email=%s, country_code=%s)",
+                        mask_email(email),
+                        DEFAULT_COUNTRY_CODE,
+                    )
 
                 # Get fresh token and trigger MFA code
-                token_data2 = await api.get_rsa_token(user_input[CONF_EMAIL])
+                stage = "reauth MFA RSA token request"
+                _log_login_stage("Philips Avent reauth", stage, email)
+                token_data2 = await api.get_rsa_token(email, DEFAULT_COUNTRY_CODE)
                 encrypted2 = await self.hass.async_add_executor_job(
                     PhilipsAventAPI.encrypt_password,
-                    user_input[CONF_PASSWORD], token_data2["pbKey"],
+                    password, token_data2["pbKey"],
                 )
+                stage = "reauth MFA code trigger"
+                _log_login_stage("Philips Avent reauth", stage, email)
                 await api.trigger_mfa(
-                    user_input[CONF_EMAIL], encrypted2, token_data2["token"]
+                    email,
+                    encrypted2,
+                    token_data2["token"],
+                    country_code=DEFAULT_COUNTRY_CODE,
                 )
 
                 # Store credentials for MFA step
-                self._email = user_input[CONF_EMAIL]
-                self._password = user_input[CONF_PASSWORD]
+                self._email = email
+                self._password = password
                 self._api = api
                 return await self.async_step_reauth_mfa()
 
             except AbortFlow:
                 raise
             except TuyaAPIError as e:
-                _LOGGER.error("Reauth login failed: %s", e)
+                _log_login_failure("Philips Avent reauth", stage, email, e)
                 errors["base"] = classify_login_error(e.code)
                 error_code = e.code
             except Exception:
-                _LOGGER.exception("Unexpected error during reauth")
+                _LOGGER.exception(
+                    "Unexpected error during Philips Avent reauth stage %s (email=%s, country_code=%s)",
+                    stage,
+                    mask_email(email),
+                    DEFAULT_COUNTRY_CODE,
+                )
                 errors["base"] = "unknown"
 
         return self.async_show_form(
@@ -248,18 +337,27 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             mfa_code = user_input["mfa_code"]
+            stage = "initialization"
 
             try:
                 # Get fresh RSA token for final login
-                token_data = await self._api.get_rsa_token(self._email)
+                stage = "reauth final MFA RSA token request"
+                _log_login_stage("Philips Avent reauth MFA", stage, self._email)
+                token_data = await self._api.get_rsa_token(self._email, DEFAULT_COUNTRY_CODE)
                 encrypted = await self.hass.async_add_executor_job(
                     PhilipsAventAPI.encrypt_password,
                     self._password, token_data["pbKey"],
                 )
 
                 # Login with MFA code
+                stage = "reauth final MFA password login"
+                _log_login_stage("Philips Avent reauth MFA", stage, self._email)
                 result = await self._api.login_password(
-                    self._email, encrypted, token_data["token"], mfa_code=mfa_code
+                    self._email,
+                    encrypted,
+                    token_data["token"],
+                    country_code=DEFAULT_COUNTRY_CODE,
+                    mfa_code=mfa_code,
                 )
 
                 sid = result["sid"]
@@ -284,11 +382,16 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except AbortFlow:
                 raise
             except TuyaAPIError as e:
-                _LOGGER.error("Reauth MFA failed: %s", e)
+                _log_login_failure("Philips Avent reauth MFA", stage, self._email, e)
                 errors["base"] = classify_login_error(e.code, mfa=True)
                 error_code = e.code
             except Exception:
-                _LOGGER.exception("Unexpected error during reauth MFA")
+                _LOGGER.exception(
+                    "Unexpected error during Philips Avent reauth MFA stage %s (email=%s, country_code=%s)",
+                    stage,
+                    mask_email(self._email),
+                    DEFAULT_COUNTRY_CODE,
+                )
                 errors["base"] = "unknown"
 
         return self.async_show_form(
